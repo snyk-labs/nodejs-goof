@@ -11,10 +11,11 @@ var moment = require('moment');
 var exec = require('child_process').exec;
 var validator = require('validator');
 
-// zip-slip
+// zip import
 var fileType = require('file-type');
-var AdmZip = require('adm-zip');
+var JSZip = require('jszip');
 var fs = require('fs');
+var path = require('path');
 
 // prototype-pollution
 var _ = require('lodash');
@@ -251,61 +252,85 @@ function isBlank(str) {
   return (!str || /^\s*$/.test(str));
 }
 
-exports.import = function (req, res, next) {
-  if (!req.files) {
-    res.send('No files were uploaded.');
-    return;
-  }
+exports.import = async function (req, res, next) {
+  try {
+    if (!req.files) {
+      res.send('No files were uploaded.');
+      return;
+    }
 
-  var importFile = req.files.importFile;
-  var data;
-  var importedFileType = fileType(importFile.data);
-  var zipFileExt = { ext: "zip", mime: "application/zip" };
-  if (importedFileType === null) {
-    importedFileType = { ext: "txt", mime: "text/plain" };
-  }
-  if (importedFileType["mime"] === zipFileExt["mime"]) {
-    var zip = AdmZip(importFile.data);
-    var extracted_path = "/tmp/extracted_files";
-    zip.extractAllTo(extracted_path, true);
-    data = "No backup.txt file found";
-    fs.readFile('backup.txt', 'ascii', function (err, data) {
-      if (!err) {
-        data = data;
+    var importFile = req.files.importFile;
+    var data;
+    var importedFileType = fileType(importFile.data);
+    var zipFileExt = { ext: "zip", mime: "application/zip" };
+    if (importedFileType === null) {
+      importedFileType = { ext: "txt", mime: "text/plain" };
+    }
+    if (importedFileType["mime"] === zipFileExt["mime"]) {
+      var zip = await JSZip.loadAsync(importFile.data);
+      var extracted_path = path.resolve('/tmp/extracted_files');
+      fs.mkdirSync(extracted_path, { recursive: true });
+      var seenPaths = new Set();
+      var entries = Object.keys(zip.files);
+      for (var i = 0; i < entries.length; i++) {
+        var name = entries[i];
+        var entry = zip.files[name];
+        if (entry.dir) {
+          continue;
+        }
+        var canonical = path.normalize(name).replace(/^\.[/\\]/, '');
+        if (seenPaths.has(canonical)) {
+          throw new Error('Duplicate zip entry path: ' + canonical);
+        }
+        seenPaths.add(canonical);
+        var dest = path.resolve(extracted_path, canonical);
+        if (!dest.startsWith(extracted_path + path.sep)) {
+          continue;
+        }
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, await entry.async('nodebuffer'));
+      }
+      data = "No backup.txt file found";
+      try {
+        data = fs.readFileSync('backup.txt', 'ascii');
+      } catch (err) {
+        // keep default message when backup.txt is missing
+      }
+    } else {
+      data = importFile.data.toString('ascii');
+    }
+    var lines = data.split('\n');
+    lines.forEach(function (line) {
+      var parts = line.split(',');
+      var what = parts[0];
+      console.log('importing ' + what);
+      var when = parts[1];
+      var locale = parts[2];
+      var format = parts[3];
+      var item = what;
+      if (!isBlank(what)) {
+        if (!isBlank(when) && !isBlank(locale) && !isBlank(format)) {
+          console.log('setting locale ' + parts[1]);
+          moment.locale(locale);
+          var d = moment(when);
+          console.log('formatting ' + d);
+          item += ' [' + d.format(format) + ']';
+        }
+
+        new Todo({
+          content: item,
+          updated_at: Date.now(),
+        }).save(function (err, todo, count) {
+          if (err) return next(err);
+          console.log('added ' + todo);
+        });
       }
     });
-  } else {
-    data = importFile.data.toString('ascii');
+
+    res.redirect('/');
+  } catch (err) {
+    next(err);
   }
-  var lines = data.split('\n');
-  lines.forEach(function (line) {
-    var parts = line.split(',');
-    var what = parts[0];
-    console.log('importing ' + what);
-    var when = parts[1];
-    var locale = parts[2];
-    var format = parts[3];
-    var item = what;
-    if (!isBlank(what)) {
-      if (!isBlank(when) && !isBlank(locale) && !isBlank(format)) {
-        console.log('setting locale ' + parts[1]);
-        moment.locale(locale);
-        var d = moment(when);
-        console.log('formatting ' + d);
-        item += ' [' + d.format(format) + ']';
-      }
-
-      new Todo({
-        content: item,
-        updated_at: Date.now(),
-      }).save(function (err, todo, count) {
-        if (err) return next(err);
-        console.log('added ' + todo);
-      });
-    }
-  });
-
-  res.redirect('/');
 };
 
 exports.about_new = function (req, res, next) {
